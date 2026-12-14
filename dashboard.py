@@ -3,14 +3,73 @@
 Çalıştır:  python dashboard.py   ->   http://localhost:8000
 """
 import ast
+import asyncio
+import functools
 import json
 import sqlite3
+import subprocess
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 DB = Path(__file__).with_name("hr.db")
 SERVER = Path(__file__).with_name("server.py")
+
+# Arayüzde gösterilen araçlar. server.py'deki diğer araçlar çalışmaya devam eder,
+# sadece burada listelenmez. Göstermek için buraya eklemek yeterli.
+# "code": sunumda göstermek için sadeleştirilmiş hali (gerçek kod server.py'de).
+# Açıklama elle yazılmaz: LLM'in gördüğü tanım server.py'den okunur (llm_view).
+SHOWN_TOOLS = {
+    "get_employee": {
+        "code": '''@mcp.tool()
+def get_employee(name: str) -> dict:
+    """Bir çalışanın unvanı, departmanı, yöneticisi, e-postası, işe giriş tarihi."""
+    return db.execute("""
+        SELECT e.first_name || ' ' || e.last_name AS name,
+               e.title, d.name AS department,
+               m.first_name || ' ' || m.last_name AS manager,
+               e.email, e.hire_date
+        FROM employees e
+        JOIN departments d    ON d.id = e.department_id
+        LEFT JOIN employees m ON m.id = e.manager_id
+        WHERE e.first_name || ' ' || e.last_name = ?
+    """, (name,)).fetchone()''',
+    },
+    "find_employees": {
+        "code": '''@mcp.tool()
+def find_employees(department: str = "", name: str = "") -> list[dict]:
+    """Çalışanları departmana ve/veya isme göre listeler."""
+    return db.execute("""
+        SELECT e.first_name || ' ' || e.last_name AS name,
+               e.title, d.name AS department, e.email
+        FROM employees e
+        JOIN departments d ON d.id = e.department_id
+        WHERE d.name LIKE '%' || ? || '%'
+          AND e.first_name || ' ' || e.last_name LIKE '%' || ? || '%'
+    """, (department, name)).fetchall()''',
+    },
+    "get_leave_balance": {
+        "code": '''@mcp.tool()
+def get_leave_balance(name: str, year: int) -> dict:
+    """Yıllık izin hakkı, kullanılan ve kalan gün."""
+    emp = db.execute("""
+        SELECT id, annual_leave_days FROM employees
+        WHERE first_name || ' ' || last_name = ?
+    """, (name,)).fetchone()
+    leaves = db.execute("""
+        SELECT start_date, end_date FROM leaves
+        WHERE employee_id = ? AND leave_type = 'annual'
+          AND status = 'approved' AND strftime('%Y', start_date) = ?
+    """, (emp["id"], str(year))).fetchall()
+    used = sum(workdays(l["start_date"], l["end_date"]) for l in leaves)
+    return {"entitled": emp["annual_leave_days"], "used": used,
+            "remaining": emp["annual_leave_days"] - used}''',
+    },
+}
+
+# Arayüzde gösterilen tablolar.
+SHOWN_TABLES = ["employees", "departments", "leaves", "audit_log"]
 
 PAGE = """<!doctype html>
 <html lang="tr">
@@ -34,6 +93,12 @@ PAGE = """<!doctype html>
   .label { color: #888; }
   aside a { color: #ddd; }
   pre { margin: 4px 0 10px; white-space: pre-wrap; }
+  #tools div { cursor: pointer; }
+  #tools div.open { background: #262626; }
+  #toolinfo { border: 1px solid #6c6; padding: 10px 14px; margin-bottom: 18px; }
+  #toolinfo pre { background: #1e1e1e; padding: 10px; color: #cfc; }
+  #toolinfo pre.llm { color: #9cf; border-left: 3px solid #9cf; }
+  .hint { color: #666; font-size: 13px; }
 </style>
 </head>
 <body>
@@ -42,10 +107,12 @@ PAGE = """<!doctype html>
 <aside>
   <div class="label">araçlar</div>
   <div id="tools"></div>
+  <div class="hint">kodu görmek için araca tıkla</div>
   <br><div class="label">tablolar</div>
   <div id="tables"></div>
 </aside>
 <main>
+  <div id="toolinfo" hidden></div>
   <div class="label" id="status">bekleniyor...</div><br>
   <div id="logs"></div>
 </main>
@@ -53,6 +120,8 @@ PAGE = """<!doctype html>
 
 <script>
 let lastId = 0;
+let openTool = "";
+let toolList = [];
 
 function pretty(text) {
   try { return JSON.stringify(JSON.parse(text), null, 2); } catch (e) { return text; }
@@ -80,14 +149,33 @@ function drawTools(tools, active, isNew) {
   box.innerHTML = "";
   for (const t of tools) {
     const div = document.createElement("div");
-    div.className = (t.write ? "write" : "read") + (t.name === active ? " active" : "") + (t.name === active && isNew ? " card new" : "");
+    div.className = (t.write ? "write" : "read") + (t.name === active ? " active" : "") +
+      (t.name === active && isNew ? " card new" : "") + (t.name === openTool ? " open" : "");
     div.title = t.doc;
+    div.onclick = () => { openTool = openTool === t.name ? "" : t.name; drawInfo(); drawTools(toolList, active, false); };
     div.textContent = t.name;
     const n = document.createElement("span");
     n.textContent = t.calls;
     div.append(n);
     box.append(div);
   }
+}
+
+function drawInfo() {
+  const box = document.getElementById("toolinfo");
+  const t = toolList.find(t => t.name === openTool);
+  box.hidden = !t;
+  if (!t) return;
+  box.innerHTML =
+    '<b class="read"></b>' +
+    '<div class="label">1. LLM\\'in gördüğü (tools/list cevabı)</div><pre class="llm"></pre>' +
+    '<div class="label">2. sunucuda çalışan kod (sadeleştirilmiş, LLM bunu görmez)</div><pre></pre>' +
+    '<div class="hint">LLM sadece 1\\'i görür: hangi aracı hangi parametreyle çağıracağına karar verir. ' +
+    'SQL\\'i sunucu çalıştırır, LLM\\'e sadece sonuç döner.</div>';
+  box.querySelector("b").textContent = t.name;
+  const pres = box.querySelectorAll("pre");
+  pres[0].textContent = JSON.stringify(t.llm, null, 2);
+  pres[1].textContent = t.code;
 }
 
 async function refresh() {
@@ -101,6 +189,7 @@ async function refresh() {
     if (top < lastId) { box.innerHTML = ""; lastId = 0; }  // veritabanı yeniden oluşturuldu
     logs.filter(l => l.id > lastId).reverse().forEach(l => box.prepend(card(l)));
     while (box.children.length > 20) box.lastChild.remove();
+    toolList = tools;
     drawTools(tools, logs.length ? logs[0].tool_name : "", top > lastId);
     lastId = Math.max(lastId, top);
     document.getElementById("status").textContent = "son güncelleme: " + new Date().toLocaleTimeString("tr-TR");
@@ -188,8 +277,29 @@ def last_logs(limit=20):
     return [dict(r) for r in rows]
 
 
+@functools.cache
+def llm_view():
+    """MCP istemcisinin tools/list ile aldığı, LLM'e verilen tanımlar: ad, açıklama, parametre şeması."""
+    try:
+        import server  # server.py'deki gerçek araç tanımları (mcp paketi gerekir)
+    except ImportError:
+        # Dashboard mcp kurulu olmayan bir python'la açıldıysa tanımları .venv'deki python'a sordur.
+        venv = Path(__file__).with_name(".venv") / "Scripts" / "python.exe"
+        try:
+            out = subprocess.run([str(venv), __file__, "--llm-view"], capture_output=True, check=True).stdout
+            return json.loads(out)
+        except (OSError, subprocess.CalledProcessError, ValueError) as e:
+            print(f"Uyarı: araç tanımları okunamadı ({e}). .venv kurulu mu?", file=sys.stderr)
+            return {}
+    result = {}
+    for t in asyncio.run(server.mcp.list_tools()):
+        d = t.model_dump(by_alias=True, mode="json", exclude_none=True)
+        result[t.name] = {k: d[k] for k in ("name", "description", "inputSchema") if k in d}
+    return result
+
+
 def tools():
-    """server.py'deki @tool ile işaretli fonksiyonlar + kaç kez çağrıldıkları."""
+    """server.py'deki @tool ile işaretli fonksiyonlardan SHOWN_TOOLS'takiler + kaç kez çağrıldıkları."""
     db = sqlite3.connect(DB)
     calls = dict(db.execute("SELECT tool_name, COUNT(*) FROM audit_log GROUP BY tool_name").fetchall())
     db.close()
@@ -198,16 +308,19 @@ def tools():
         for dec in getattr(fn, "decorator_list", []):
             if isinstance(dec, ast.Call) and getattr(dec.func, "id", "") == "tool":
                 write = any(k.arg == "write" and k.value.value for k in dec.keywords)
-                doc = (ast.get_docstring(fn) or "").partition(chr(10))[0]
-                result.append({"name": fn.name, "write": write, "doc": doc, "calls": calls.get(fn.name, 0)})
-    return result
+                if fn.name in SHOWN_TOOLS:
+                    llm = llm_view().get(fn.name, {})
+                    result.append({"name": fn.name, "write": write, "doc": llm.get("description", ""),
+                                   "llm": llm, "code": SHOWN_TOOLS[fn.name]["code"],
+                                   "calls": calls.get(fn.name, 0)})
+    return sorted(result, key=lambda t: list(SHOWN_TOOLS).index(t["name"]))
 
 
 def table_names():
     db = sqlite3.connect(DB)
-    names = [r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY rowid")]
+    names = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     db.close()
-    return names
+    return [n for n in SHOWN_TABLES if n in names]
 
 
 def table_rows(name):
@@ -251,5 +364,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    if "--llm-view" in sys.argv:  # llm_view() için yardımcı mod
+        print(json.dumps(llm_view()))
+        sys.exit()
     print("MCP Monitor: http://localhost:8000  (durdurmak için Ctrl+C)")
     ThreadingHTTPServer(("localhost", 8000), Handler).serve_forever()

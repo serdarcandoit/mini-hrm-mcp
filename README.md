@@ -62,6 +62,9 @@ Kontrol: `claude mcp list`
 Tarayıcıda http://localhost:8000 açın. Her araç çağrısı bir kart olarak düşer: saat, araç adı,
 parametreler, çalışan SQL ve dönen sonuç. Okuma yapan araçlar yeşil, yazan araç kırmızı.
 
+Arayüzde sadece `dashboard.py` başındaki `SHOWN_TOOLS` araçları ve `SHOWN_TABLES` tabloları görünür
+(server.py'deki tüm araçlar yine çalışır). Bir araca tıklayınca açıklaması ve sadeleştirilmiş kodu açılır.
+
 Terminalde kısa özet için: `.venv\Scripts\python show_latest.py`
 
 ## Tablolar
